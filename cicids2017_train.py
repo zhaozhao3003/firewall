@@ -8,19 +8,35 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from tqdm import tqdm
 import os
+import json
 import warnings
 warnings.filterwarnings('ignore')
 
-# -------------------- 1. 数据路径配置 --------------------
+# -------------------- 1. GPU配置 --------------------
+# 检测可用GPU数量
+NUM_GPUS = torch.cuda.device_count()
+print(f"检测到 GPU 数量: {NUM_GPUS}")
+
+if NUM_GPUS >= 2:
+    DEVICE = torch.device('cuda')
+    print(f"使用多卡模式: {torch.cuda.get_device_name(0)} + {torch.cuda.get_device_name(1)}")
+    # 多卡时增大 batch_size（每个GPU处理一部分）
+    BATCH_SIZE_PER_GPU = 256
+    BATCH_SIZE = BATCH_SIZE_PER_GPU * NUM_GPUS
+    print(f"Batch Size: {BATCH_SIZE} (每个GPU: {BATCH_SIZE_PER_GPU})")
+else:
+    DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    BATCH_SIZE = 256
+    print(f"使用设备: {DEVICE}")
+
+# -------------------- 2. 数据路径配置 --------------------
 DATA_DIR = '/kaggle/input/cicids2017'  # CICIDS2017数据集路径
-BATCH_SIZE = 256
 EPOCHS = 20
 LR = 1e-3
-DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 TEST_SIZE = 0.2
 RANDOM_STATE = 42
 
-print(f"使用设备: {DEVICE}")
+print(f"Batch Size 总计: {BATCH_SIZE}")
 
 # -------------------- 2. 加载CICIDS2017数据 --------------------
 print("正在加载数据...")
@@ -182,7 +198,14 @@ class MLPClassifier(nn.Module):
     def forward(self, x):
         return self.network(x)
 
-model = MLPClassifier(num_features, num_classes).to(DEVICE)
+model = MLPClassifier(num_features, num_classes)
+
+# -------------------- 7.1 多卡并行支持 --------------------
+if NUM_GPUS >= 2:
+    print(f"\n启用 DataParallel，使用 {NUM_GPUS} 张 GPU")
+    model = nn.DataParallel(model)
+
+model = model.to(DEVICE)
 print(model)
 
 # 计算类别权重（处理不平衡）
@@ -210,12 +233,17 @@ def train_one_epoch(loader, epoch):
         
         optimizer.zero_grad()
         outputs = model(features)
+        
+        # DataParallel 输出是 (batch_size, num_classes)，labels 需要匹配
         loss = criterion(outputs, labels)
         
         loss.backward()
         optimizer.step()
         
-        total_loss += loss.item() * features.size(0)
+        # 多卡训练时 loss 是平均值，需要乘回 batch 大小
+        batch_size = features.size(0)
+        total_loss += loss.item() * batch_size * (NUM_GPUS if NUM_GPUS >= 2 else 1)
+        
         _, predicted = torch.max(outputs, 1)
         correct += (predicted == labels).sum().item()
         total += labels.size(0)
@@ -246,7 +274,10 @@ def validate(loader):
             outputs = model(features)
             loss = criterion(outputs, labels)
             
-            total_loss += loss.item() * features.size(0)
+            # 多卡训练时 loss 是平均值，需要乘回 batch 大小
+            batch_size = features.size(0)
+            total_loss += loss.item() * batch_size * (NUM_GPUS if NUM_GPUS >= 2 else 1)
+            
             _, predicted = torch.max(outputs, 1)
             correct += (predicted == labels).sum().item()
             total += labels.size(0)
@@ -298,8 +329,10 @@ for epoch in range(EPOCHS):
     
     if val_acc > best_acc:
         best_acc = val_acc
+        # 保存模型（处理 DataParallel 的 module. 前缀）
+        model_state = model.module.state_dict() if isinstance(model, nn.DataParallel) else model.state_dict()
         torch.save({
-            'model_state_dict': model.state_dict(),
+            'model_state_dict': model_state,
             'label_encoder_classes': label_encoder.classes_,
             'scaler_mean': scaler.mean_,
             'scaler_scale': scaler.scale_,
@@ -350,6 +383,7 @@ print("="*50)
 print(f"原始数据总量: {len(data)} 条")
 print(f"特征数量: {num_features}")
 print(f"类别数量: {num_classes}")
+print(f"GPU数量: {NUM_GPUS}")
 print(f"\n训练集: {len(X_train)} 条")
 print(f"验证集: {len(X_val)} 条")
 print(f"\n各类别训练样本数:")
@@ -369,10 +403,10 @@ model_info = {
     'classes': label_encoder.classes_.tolist(),
     'scaler_mean': scaler.mean_.tolist(),
     'scaler_scale': scaler.scale_.tolist(),
-    'best_accuracy': best_acc
+    'best_accuracy': best_acc,
+    'num_gpus': NUM_GPUS
 }
 
-import json
 with open('model_info.json', 'w') as f:
     json.dump(model_info, f, indent=2)
 
